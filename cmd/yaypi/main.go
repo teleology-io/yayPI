@@ -71,17 +71,23 @@ func newAPIKeyCmd() *cobra.Command {
 
 // newSeedCmd creates the `yaypi seed` subcommand.
 func newSeedCmd(configFile *string) *cobra.Command {
-	return &cobra.Command{
+	var upsert, dryRun bool
+	cmd := &cobra.Command{
 		Use:   "seed",
-		Short: "Insert seed data (idempotent)",
+		Short: "Insert seed data (idempotent; --upsert also updates existing rows)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSeed(*configFile)
+			return runSeed(*configFile, seed.Options{Upsert: upsert, DryRun: dryRun})
 		},
 	}
+	cmd.Flags().BoolVar(&upsert, "upsert", false,
+		"update rows whose key_field already exists instead of skipping them")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false,
+		"apply everything in a transaction, report counts, then roll back")
+	return cmd
 }
 
 // runSeed loads config and applies all seed definitions.
-func runSeed(configFile string) error {
+func runSeed(configFile string, opts seed.Options) error {
 	cfg, err := config.Load(configFile)
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
@@ -106,12 +112,19 @@ func runSeed(configFile string) error {
 		return fmt.Errorf("connecting to database: %w", err)
 	}
 	defer dbManager.Close()
+	for _, entity := range reg.Entities() {
+		if entity.Database != "" {
+			dbManager.RegisterEntityDB(entity.Name, entity.Database)
+		}
+	}
 
-	if err := seed.Run(context.Background(), seeds, reg, dbManager); err != nil {
+	if err := seed.Run(context.Background(), seeds, reg, dbManager, opts); err != nil {
 		return fmt.Errorf("seeding: %w", err)
 	}
 
-	log.Info().Msg("seed complete")
+	if !opts.DryRun { // the runner already logged the dry-run rollback
+		log.Info().Msg("seed complete")
+	}
 	return nil
 }
 

@@ -67,7 +67,9 @@ cd examples/community-blog && ../yaypi run # run the community blog example
 yaypi validate --config yaypi.yaml         # validate config
 yaypi migrate generate --name init         # generate initial migration
 yaypi migrate up                           # apply migrations
-yaypi seed                                 # run seed files manually
+yaypi seed                                 # run seed files manually (insert-only)
+yaypi seed --upsert                        # also update existing rows from the seed files
+yaypi seed --upsert --dry-run              # preview counts, roll back
 yaypi spec generate --name api             # generate OpenAPI spec
 ```
 

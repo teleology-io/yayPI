@@ -115,7 +115,7 @@ include:
 yaypi init <name>    # scaffold a new project
 yaypi run            # start the server
 yaypi migrate        # generate and apply schema migrations
-yaypi seed           # run seed files
+yaypi seed           # run seed files (--upsert updates existing rows, --dry-run previews)
 yaypi spec           # export OpenAPI spec to JSON
 yaypi apikey generate  # create an API key and its storable digest
 ```

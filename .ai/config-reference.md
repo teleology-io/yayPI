@@ -502,7 +502,7 @@ seeds:
         role: admin
 ```
 
-Seeds run via `yaypi seed` (not at server start).
+Seeds run via `yaypi seed` (not at server start). Existing rows are skipped; `yaypi seed --upsert` updates them instead (listed columns only, `updated_at` bumped, no hooks/rules/audit). `key_field` may be any column, including the primary key, and should be unique. Each run is one transaction per database (a failing row rolls back everything); `--dry-run` reports counts and rolls back.
 
 ---
 

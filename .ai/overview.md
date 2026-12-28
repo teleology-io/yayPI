@@ -14,7 +14,7 @@ Every included YAML file has a `kind` field that tells yayPi what it contains:
 | `endpoints` | REST routes for one or more entities |
 | `auth` | Built-in register/login/me/OAuth2/refresh endpoints |
 | `jobs` | Background cron jobs (SQL, HTTP or plugin) |
-| `seed` | Idempotent seed data rows inserted at startup |
+| `seed` | Idempotent seed data rows, applied with `yaypi seed` (`--upsert` updates existing rows, `--dry-run` previews; one transaction per database) |
 | `email` | Email notification hooks triggered by entity lifecycle events |
 | `webhooks` | Outbound HTTP hooks on entity lifecycle events, and (`mode: inbound`) signed receivers that write entities or call plugins |
 | `policy` | Casbin RBAC rules (skipped at load time; processed by policy engine) |

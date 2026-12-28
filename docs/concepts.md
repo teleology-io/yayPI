@@ -15,12 +15,11 @@ yayPi is a **runtime interpreter**, not a code generator. When you run `yaypi ru
 5. Build the **schema registry** (resolved entity definitions)
 6. Connect to the database(s)
 7. Optionally auto-migrate (dev only)
-8. Run seed files (idempotent)
-9. Load the Casbin policy engine from `roles.yaml` + `model.conf`
-10. Initialize plugins; auto-register email and webhook hooks
-11. Build the chi router (one route per CRUD operation)
-12. Start cron scheduler
-13. Listen for HTTP requests
+8. Load the Casbin policy engine from `roles.yaml` + `model.conf`
+9. Initialize plugins; auto-register email and webhook hooks
+10. Build the chi router (one route per CRUD operation)
+11. Start cron scheduler
+12. Listen for HTTP requests
 
 ## The `kind` system
 
@@ -32,7 +31,7 @@ Every YAML file (other than `yaypi.yaml` itself) must declare a `kind`. The load
 | `endpoints` | Defines REST routes for one or more entities |
 | `auth` | Defines register, login, me, OAuth2, and refresh routes |
 | `jobs` | Defines background cron jobs |
-| `seed` | Defines idempotent seed rows inserted at startup |
+| `seed` | Defines idempotent seed rows, applied with `yaypi seed` |
 | `email` | Defines email notifications triggered by lifecycle events |
 | `webhooks` | HTTP webhooks: outbound on lifecycle events, or inbound receivers (`mode: inbound`) that write entities |
 | `policy` | Defines RBAC roles and permissions |
@@ -207,7 +206,7 @@ Email and webhook triggers are configured in YAML with no Go code. Both go throu
 
 ## Seed data
 
-Seed files (`kind: seed`) define rows that should exist in the database. They are applied with `yaypi seed` and are **idempotent** — if a row with the given `key_field` value already exists, it is skipped.
+Seed files (`kind: seed`) define rows that should exist in the database. They are applied with `yaypi seed` (never by `yaypi run` or server start) and are **idempotent** — if a row with the given `key_field` value already exists, it is skipped. Pass `--upsert` to update existing rows instead (see [Insert-only vs upsert](#insert-only-vs-upsert)).
 
 ### File format
 
@@ -246,8 +245,27 @@ seeds:
 Seeds are applied by the CLI (typically as a deploy step after `migrate up`):
 
 ```bash
-yaypi seed
+yaypi seed            # insert missing rows, leave existing ones alone
+yaypi seed --upsert   # insert missing rows and update existing ones
 ```
+
+### Insert-only vs upsert
+
+| | `yaypi seed` | `yaypi seed --upsert` |
+|---|---|---|
+| Row's `key_field` value not in the table | inserted | inserted |
+| Row's `key_field` value already in the table | skipped, unchanged | updated |
+| Columns the seed row doesn't list | — | left as they are |
+| `updated_at` (entities with `timestamps: true`) | — | set to now, unless the row sets it |
+| Rows in the table but not in any seed file | left alone | left alone (never deleted) |
+
+Things to know:
+
+- **`key_field` can be any column**, including the primary key. If seed rows carry their own ids, `key_field: id` matches on them. The field doesn't need `natural_key` on the entity; that setting is for the upsert *endpoint* and `Store.Upsert`, not for seeds.
+- **Pick a unique `key_field`.** If it isn't unique (a `title`, say), insert-only seeding skips a new row whenever any existing row shares its value, and `--upsert` overwrites every row with that value.
+- **Seeds write SQL directly.** Hooks, entity `rules`, field validation and audit logging don't run, the same as insert-only seeding. Run your own validation over the files first if the data matters.
+- **One transaction per database.** A failing row rolls back the whole run, not just its entry. `--dry-run` runs everything and rolls back, so you can preview the counts first. A run that spans several databases is atomic per database only: if a later database's commit fails, earlier ones stay committed.
+- **`User` seeds** hash `password` again on every `--upsert` run, so the stored hash changes even when the password doesn't.
 
 The command is idempotent — running it multiple times is safe.
 

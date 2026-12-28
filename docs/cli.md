@@ -96,8 +96,6 @@ INF shutting down signal=interrupt
 
 The server waits up to `server.shutdown_timeout` for in-flight requests to complete before exiting.
 
-On startup, seed files (`kind: seed`) are applied automatically before routes are registered.
-
 **Plugins:** When you need plugins, use yaypi as a library in your own `main.go` instead of this command. See [Plugins](plugins.md) for details.
 
 ---
@@ -108,17 +106,42 @@ Apply seed files. Seeds are not applied by `yaypi run`; run this after `yaypi mi
 
 ```bash
 yaypi seed
+yaypi seed --upsert
+yaypi seed --upsert --dry-run
 yaypi seed --config path/to/yaypi.yaml
 ```
 
-Seeds are **idempotent** — rows are only inserted if a row with the matching `key_field` value does not already exist. Running this multiple times is safe.
+| Flag | Default | Description |
+|---|---|---|
+| `--upsert` | `false` | Update rows whose `key_field` value already exists instead of skipping them |
+| `--dry-run` | `false` | Apply everything inside the transaction, print the counts, then roll back. The database is left unchanged |
 
-**Output:**
+By default seeds are **insert-only and idempotent**: a row is inserted only if no row with the matching `key_field` value exists, and existing rows are never changed. Running this multiple times is safe.
+
+With `--upsert`, existing rows are **updated** from the seed file: every column the seed row lists (except `key_field`) is overwritten, columns the row doesn't list are left as they are, and `updated_at` is set to now on entities with `timestamps: true`. New rows are inserted as usual. Use it when the seed files are the source of truth for the data, for example content that is edited in YAML and pushed to the database.
+
+**One transaction per run.** Every seed entry for a database is applied inside one transaction, committed only after all entries succeed. If any row fails, the whole run is rolled back and nothing is written. Each database is atomic on its own: a run that seeds entities on several databases commits them one after another, so if a later commit fails, the databases committed before it keep their changes.
+
+With `--dry-run`, the run does all the same work and prints the same counts, then rolls back. Use it to preview an `--upsert` before applying it.
+
+**Output** — one line per seed entry, then a summary:
 ```
-INF seed applied entity=Role key=admin
-INF seed skipped (already exists) entity=Role key=editor
+INF seed applied entity=Role inserted=1 skipped=2
 INF seed complete
 ```
+
+With `--upsert`, `updated` replaces `skipped` (every existing row that matched is counted, changed or not):
+```
+INF seed applied entity=Role inserted=1 updated=2
+INF seed complete
+```
+
+With `--dry-run`, each line also has `dry_run=true` and the run ends with:
+```
+INF dry run: all seed changes rolled back
+```
+
+Per-entry `seed applied` lines are written before the commit. If a later entry fails, the run ends with `ERR seed failed; all changes rolled back`, and none of the earlier "applied" entries were kept.
 
 Seed files must be included via the `include:` globs in `yaypi.yaml`:
 

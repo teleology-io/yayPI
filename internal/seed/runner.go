@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -16,18 +17,87 @@ import (
 	"github.com/teleology-io/yayPI/internal/schema"
 )
 
-// Run inserts seed rows for all SeedDef entries. Each row is only inserted if
-// no existing row matches the key_field value, making it safe to run repeatedly.
-func Run(ctx context.Context, seeds []config.SeedDef, reg *schema.Registry, dbMgr *db.Manager) error {
-	for _, sd := range seeds {
-		if err := applySeed(ctx, sd, reg, dbMgr); err != nil {
-			return fmt.Errorf("seed %q: %w", sd.Entity, err)
+// Options controls how seed rows are applied.
+type Options struct {
+	// Upsert updates rows whose key_field value already exists (every column the seed row
+	// lists, except the key) instead of skipping them. Columns the row doesn't list are left
+	// as they are. updated_at is set to now on entities with timestamps.
+	Upsert bool
+	// DryRun applies every row inside the run's transactions, logs the counts, then rolls
+	// everything back so the database is left unchanged.
+	DryRun bool
+}
+
+// execer is the subset of *sql.DB / *sql.Tx the runner needs.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
+}
+
+// txSet holds one open transaction per database touched by a run, opened lazily.
+type txSet struct {
+	order []*db.DB
+	txs   map[*db.DB]*sql.Tx
+}
+
+func (s *txSet) get(ctx context.Context, dbc *db.DB) (*sql.Tx, error) {
+	if tx, ok := s.txs[dbc]; ok {
+		return tx, nil
+	}
+	tx, err := dbc.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	s.txs[dbc] = tx
+	s.order = append(s.order, dbc)
+	return tx, nil
+}
+
+func (s *txSet) rollback() {
+	for _, d := range s.order {
+		_ = s.txs[d].Rollback()
+	}
+}
+
+// commit commits each database's transaction in the order they were opened. Each database
+// is atomic on its own; if a later commit fails, databases committed before it stay
+// committed and the rest are rolled back.
+func (s *txSet) commit() error {
+	for i, d := range s.order {
+		if err := s.txs[d].Commit(); err != nil {
+			for _, rest := range s.order[i+1:] {
+				_ = s.txs[rest].Rollback()
+			}
+			return fmt.Errorf("committing seed transaction: %w", err)
 		}
 	}
 	return nil
 }
 
-func applySeed(ctx context.Context, sd config.SeedDef, reg *schema.Registry, dbMgr *db.Manager) error {
+// Run applies seed rows for all SeedDef entries. By default a row is only inserted if no
+// existing row matches its key_field value, so it is safe to run repeatedly; with
+// Options.Upsert, matching rows are updated instead.
+//
+// The whole run is one transaction per database: if any row fails, nothing is written.
+// With Options.DryRun the transactions are rolled back after the counts are logged.
+func Run(ctx context.Context, seeds []config.SeedDef, reg *schema.Registry, dbMgr *db.Manager, opts Options) error {
+	txs := &txSet{txs: map[*db.DB]*sql.Tx{}}
+	for _, sd := range seeds {
+		if err := applySeed(ctx, sd, reg, dbMgr, txs, opts); err != nil {
+			txs.rollback()
+			log.Error().Str("entity", sd.Entity).Msg("seed failed; all changes rolled back")
+			return fmt.Errorf("seed %q: %w", sd.Entity, err)
+		}
+	}
+	if opts.DryRun {
+		txs.rollback()
+		log.Info().Msg("dry run: all seed changes rolled back")
+		return nil
+	}
+	return txs.commit()
+}
+
+func applySeed(ctx context.Context, sd config.SeedDef, reg *schema.Registry, dbMgr *db.Manager, txs *txSet, opts Options) error {
 	entity, ok := reg.GetEntity(sd.Entity)
 	if !ok {
 		return fmt.Errorf("entity %q not found in registry", sd.Entity)
@@ -40,10 +110,14 @@ func applySeed(ctx context.Context, sd config.SeedDef, reg *schema.Registry, dbM
 	if err != nil {
 		return fmt.Errorf("getting database connection: %w", err)
 	}
+	tx, err := txs.get(ctx, dbc)
+	if err != nil {
+		return err
+	}
 
 	table := dbc.Dialect.QuoteIdent(entity.Table)
 	keyCol := dbc.Dialect.QuoteIdent(toSnakeCase(sd.KeyField))
-	inserted, skipped := 0, 0
+	inserted, updated, skipped := 0, 0, 0
 
 	for _, row := range sd.Data {
 		if err := prepareUserRow(entity, row); err != nil {
@@ -54,29 +128,45 @@ func applySeed(ctx context.Context, sd config.SeedDef, reg *schema.Registry, dbM
 			return fmt.Errorf("row missing key_field %q", sd.KeyField)
 		}
 
-		exists, err := rowExists(ctx, dbc, table, keyCol, keyVal)
+		exists, err := rowExists(ctx, tx, dbc, table, keyCol, keyVal)
 		if err != nil {
 			return fmt.Errorf("checking existence: %w", err)
 		}
 		if exists {
-			skipped++
+			if !opts.Upsert {
+				skipped++
+				continue
+			}
+			if err := updateRow(ctx, tx, dbc, table, keyCol, sd.KeyField, keyVal, row, entity.Timestamps); err != nil {
+				return fmt.Errorf("updating row %s=%v: %w", sd.KeyField, keyVal, err)
+			}
+			updated++
 			continue
 		}
 
-		if err := insertRow(ctx, dbc, table, row); err != nil {
+		if err := insertRow(ctx, tx, dbc, table, row); err != nil {
 			return fmt.Errorf("inserting row: %w", err)
 		}
 		inserted++
 	}
 
-	log.Info().Str("entity", sd.Entity).Int("inserted", inserted).Int("skipped", skipped).Msg("seed applied")
+	ev := log.Info().Str("entity", sd.Entity).Int("inserted", inserted)
+	if opts.Upsert {
+		ev = ev.Int("updated", updated)
+	} else {
+		ev = ev.Int("skipped", skipped)
+	}
+	if opts.DryRun {
+		ev = ev.Bool("dry_run", true)
+	}
+	ev.Msg("seed applied")
 	return nil
 }
 
-func rowExists(ctx context.Context, dbc *db.DB, quotedTable, quotedKeyCol string, keyVal interface{}) (bool, error) {
+func rowExists(ctx context.Context, ex execer, dbc *db.DB, quotedTable, quotedKeyCol string, keyVal interface{}) (bool, error) {
 	// Build query with $1 placeholder then rebind for the dialect.
 	q := dbc.Dialect.Rebind(fmt.Sprintf("SELECT 1 FROM %s WHERE %s = $1 LIMIT 1", quotedTable, quotedKeyCol))
-	row := dbc.SQL.QueryRowContext(ctx, q, keyVal)
+	row := ex.QueryRowContext(ctx, q, keyVal)
 	var n int
 	if err := row.Scan(&n); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -87,7 +177,7 @@ func rowExists(ctx context.Context, dbc *db.DB, quotedTable, quotedKeyCol string
 	return true, nil
 }
 
-func insertRow(ctx context.Context, dbc *db.DB, quotedTable string, row map[string]interface{}) error {
+func insertRow(ctx context.Context, ex execer, dbc *db.DB, quotedTable string, row map[string]interface{}) error {
 	cols := make([]string, 0, len(row))
 	vals := make([]interface{}, 0, len(row))
 	placeholders := make([]string, 0, len(row))
@@ -107,7 +197,46 @@ func insertRow(ctx context.Context, dbc *db.DB, quotedTable string, row map[stri
 		strings.Join(placeholders, ", "),
 	))
 
-	_, err := dbc.SQL.ExecContext(ctx, q, vals...)
+	_, err := ex.ExecContext(ctx, q, vals...)
+	return err
+}
+
+// updateRow overwrites the columns listed in row (except the key) on the row whose key
+// column equals keyVal. On entities with timestamps, updated_at is set to now unless the
+// seed row sets it.
+func updateRow(ctx context.Context, ex execer, dbc *db.DB, quotedTable, quotedKeyCol, keyField string, keyVal interface{}, row map[string]interface{}, timestamps bool) error {
+	keys := make([]string, 0, len(row))
+	for k := range row {
+		if k != keyField {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil // the row lists only its key: nothing to update
+	}
+	sort.Strings(keys)
+
+	sets := make([]string, 0, len(keys)+1)
+	vals := make([]interface{}, 0, len(keys)+1)
+	setsUpdatedAt := false
+	for i, k := range keys {
+		col := toSnakeCase(k)
+		if col == "updated_at" {
+			setsUpdatedAt = true
+		}
+		sets = append(sets, fmt.Sprintf("%s = $%d", dbc.Dialect.QuoteIdent(col), i+1))
+		vals = append(vals, row[k])
+	}
+	if timestamps && !setsUpdatedAt {
+		sets = append(sets, dbc.Dialect.QuoteIdent("updated_at")+" = CURRENT_TIMESTAMP")
+	}
+	vals = append(vals, keyVal)
+
+	q := dbc.Dialect.Rebind(fmt.Sprintf(
+		"UPDATE %s SET %s WHERE %s = $%d",
+		quotedTable, strings.Join(sets, ", "), quotedKeyCol, len(vals),
+	))
+	_, err := ex.ExecContext(ctx, q, vals...)
 	return err
 }
 
